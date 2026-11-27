@@ -1,4 +1,50 @@
-# VIctory on an RX 7900 XTX
+# Victory-Belobug-Micro
+
+A Linux/Proton + low-VRAM (4 GB) optimization fork of `VIctory-Belobug-AMD` (based on [VIctory](https://github.com/Marvisak/VIctory)), tuned to run **GTA VI (Xbox Series S 1.0.2.1)** at **native 1280×720 (`VICTORY_RENDER_SCALE=1.0`)** on **4 GB GPUs** (tested on an NVIDIA GTX 1650 laptop, 16 GB RAM, Intel i5-11400H, Proton Hotfix + `vkd3d-proton`).
+
+> **This repository contains no game files, code, or assets.** You need your own copy of the game. It is not affiliated with or endorsed by the game's developer or publisher.
+
+## Measured Results (GTX 1650 4 GB, Linux Proton Hotfix)
+
+- **Menus / Startup:** `60.0 FPS` (`16.7 ms/frame`, 0 dropped draws, 0 errors)
+- **3D World (Native 1280×720):** up to **`4.4 FPS` (`227.1 ms/frame` at `4,175–4,642 draws/frame`)**
+- **Texture Compression (`over_cap`):** `~27 GB` of streamed console textures compressed to `~4 GB` while keeping UI, HUD, fonts, and render-target aliases at 100% native resolution
+- **Stability:** 51+ minute world sessions with zero shader compiler crashes and watchdog timeout protection (`VICTORY_NO_WATCHDOG=1`)
+
+## What Victory-Belobug-Micro Adds
+
+| Feature / Switch | File | What it does |
+|---|---|---|
+| **Adaptive Per-Texture Judge** | [`resource.rs`](crates/victory-gpu/src/resource.rs) | Keeps UI, HUD, splash/loading screens, fonts, NPOT textures, `<5` mip chains, and uncompressed/RT-aliased formats (`R9G9B9E5`, `RGBA8`) at 100% native resolution. Selectively downscales streamed `BC1`–`BC7` 3D world mips by format role (`BC4`/`BC5` normals `128`/`64`, `<=512` props/signs `512`/`256`, `1K–4K` megatextures `256`/`128`) and live VRAM pressure. |
+| **LRU Texture Budget Eviction** | [`resource.rs`](crates/victory-gpu/src/resource.rs) | Evicts oldest idle textures once `VICTORY_TEXTURE_BUDGET_MB` exceeds 85% so 16 GB hosts avoid Linux swap stalls. |
+| **VRAM → System RAM Spillover** | [`shadow.rs`](crates/victory-gpu/src/shadow.rs) | `VICTORY_CARD_SPILL=1` lets `>= 128 KiB` `D3D12_HEAP_TYPE_DEFAULT` GPU buffers spill into shared system RAM (GTT) past 4 GB VRAM instead of falling back to CPU snapshotting. |
+| **RT / Unused Shader Fast-Skip** | [`make.rs`](crates/victory-gpu/src/pipeline/make.rs) | `VICTORY_ACTIVATE_RAYS=0`, `VICTORY_RT_RESOLVE=0`, and `VICTORY_SKIP_PIPELINES` skip compiling and running ray-tracing compute shaders that stall or crash `libnvidia-glvkspirv.so`. |
+| **30s GPU Watchdog Bypass** | [`resolution.rs`](crates/victory-loader/src/resolution.rs) | `VICTORY_NO_WATCHDOG=1` patches `title+0x2215ab8` to cleanly exit RAGE's HangDetector thread so heavy world-streaming frames never kill the game. |
+| **BAR1 & `d3dcompiler_47` Fixes** | [`ambient.rs`](crates/victory-gpu/src/ambient.rs), [`compose.rs`](crates/victory-gpu/src/compose.rs), [`host.rs`](crates/victory-gpu/src/host.rs) | Explicit D3D12 root signatures (removing inline `[RootSignature]`), `VKD3D_CONFIG=descriptor_heap,no_upload_hvv,nodxr` to stay within 256 MiB PCIe BAR1, and Proton Hotfix (`vkd3d-proton` Nov 16+) compatibility. |
+| **Linux Launch Scripts** | [`scripts/launch_anyxboxx.sh`](scripts/launch_anyxboxx.sh), [`scripts/run_anyxboxx.bat`](scripts/run_anyxboxx.bat) | Pre-configured launch environment for 6C/12T CPUs, GTX 1650 Optimus offload, native `d3dcompiler_47.dll`, `VICTORY_FILL_TITLE=2`, `VICTORY_GUARD_HOT=1000`, and `VICTORY_THIN_THREADS=10`. |
+
+## Quick Start (Linux + Proton Hotfix)
+
+1. Cross-compile `victory.exe` for `x86_64-pc-windows-msvc` (using `clang-cl`, `lld-link`, and `xwin-sdk`):
+   ```bash
+   XWIN="$HOME/.local/share/xwin-sdk"
+   MSVC="$XWIN/VC/Tools/MSVC/14.44.17.14"
+   KIT="$XWIN/Windows Kits/10"
+   CC_x86_64_pc_windows_msvc=clang-cl \
+   AR_x86_64_pc_windows_msvc=llvm-lib \
+   CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link \
+   CARGO_ENCODED_RUSTFLAGS="-Lnative=${MSVC}/lib/x64"$'\x1f'"-Lnative=${KIT}/Lib/10.0.26100/ucrt/x64"$'\x1f'"-Lnative=${KIT}/Lib/10.0.26100/um/x64" \
+   cargo build --release -p victory --target x86_64-pc-windows-msvc
+   ```
+2. Place a native Microsoft `d3dcompiler_47.dll` (`10.0.26100+`) alongside `target/x86_64-pc-windows-msvc/release/victory.exe`.
+3. Update `BASE` and `GAME_WIN` paths in [`scripts/launch_anyxboxx.sh`](scripts/launch_anyxboxx.sh) and [`scripts/run_anyxboxx.bat`](scripts/run_anyxboxx.bat), ensure Steam **Proton Hotfix** is installed, and run:
+   ```bash
+   bash scripts/launch_anyxboxx.sh
+   ```
+
+---
+
+## Upstream Base: VIctory on an RX 7900 XTX
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
 that runs an Xbox Series title natively on Windows from files the user supplies.
