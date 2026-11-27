@@ -2,8 +2,6 @@
 
 A Linux/Proton + low-VRAM (4 GB) optimization fork of `VIctory-Belobug-AMD` (based on [VIctory](https://github.com/Marvisak/VIctory)), tuned to run **GTA VI (Xbox Series S 1.0.2.1)** at **native 1280×720 (`VICTORY_RENDER_SCALE=1.0`)** on **4 GB GPUs** (tested on an NVIDIA GTX 1650 laptop, 16 GB RAM, Intel i5-11400H, Proton Hotfix + `vkd3d-proton`).
 
-All modifications in this fork were created exclusively with **Google Gemini** inside **Antigravity**.
-
 > **This repository contains no game files, code, or assets.** You need your own copy of the game. It is not affiliated with or endorsed by the game's developer or publisher.
 
 ## Measured Results (GTX 1650 4 GB, Linux Proton Hotfix)
@@ -208,7 +206,7 @@ commits taken from elsewhere name the commit and its author.
 - **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
-- This fork's changes were made with [Claude Code](https://claude.com/claude-code).
+- Victory-Belobug-Micro's changes were made exclusively with **Google Gemini** inside **Antigravity** (on top of `VIctory-Belobug-AMD`, whose earlier fork changes were made with [Claude Code](https://claude.com/claude-code)).
 
 ## License
 
