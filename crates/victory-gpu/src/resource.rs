@@ -1295,10 +1295,13 @@ fn video_memory_percent() -> u64 {
     pct
 }
 
-/// How many of a streamed placed 2D texture's largest mips to skip so no side
-/// passes `VICTORY_TEXTURE_MAX` (0: uncapped; unset: 1024, then 512 from 92 %
-/// of the VRAM budget and 256 from 97 %, after `VIctory-vitesse` 7ada43b6).
-/// Keeps 16 GB cards from filling VRAM and stalling thousands of textures.
+/// Adaptive per-texture quality cap for streamed placed 2D textures:
+/// - Leaves UI, HUD, splash/loading screens, fonts, non-power-of-two textures,
+///   short mip chains (< 5 mips), and all uncompressed / render-target-aliased
+///   formats (`R9G9B9E5`, `RGBA8`, LUTs) at 100% full native resolution (`0`).
+/// - Downscales only 4x4 block-compressed (`BC1`..`BC7`) power-of-two 3D world
+///   textures (`>= 5` mips), judging by format role (normal/roughness `BC4`/`BC5`
+///   vs color/albedo `BC1`–`BC3`/`BC6H`/`BC7`), original size, and live VRAM load.
 #[cfg(windows)]
 fn over_cap(desc: &ResourceDesc) -> u32 {
     static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1310,13 +1313,37 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
     if set == Some(0) {
         return 0;
     }
-    let max = set.unwrap_or_else(|| match video_memory_percent() {
-        0..92 => 1024,
-        92..97 => 512,
-        _ => 256,
-    });
+    // Keep UI, splash/loading screens, fonts, icons, and render-target aliases
+    // untouched: require >= 5 mips, power-of-two dimensions, and BC1..BC7 format.
+    let h = u64::from(desc.height);
+    let is_bc = matches!(desc.format, 70..=84 | 94..=99);
+    if !is_bc
+        || desc.mip_levels < 5
+        || !desc.width.is_power_of_two()
+        || !h.is_power_of_two()
+    {
+        return 0;
+    }
+    let is_normal_or_mask = matches!(desc.format, 79..=84); // BC4 / BC5
+    let pct = video_memory_percent();
+    let judged = if is_normal_or_mask {
+        match pct {
+            0..70 => 128,
+            _ => 64,
+        }
+    } else if desc.width <= 512 && h <= 512 {
+        // Medium props, character details, street signs, badges: keep sharp unless VRAM is tight.
+        if pct < 85 { 512 } else { 256 }
+    } else {
+        // Large 1K-4K streamed world megatextures: cap aggressively to cut detile & memory load.
+        match pct {
+            0..70 => 256,
+            _ => 128,
+        }
+    };
+    let max = set.map_or(judged, |cap| judged.min(cap));
     let mut skip = 0u32;
-    while (desc.width >> skip) > max || (u64::from(desc.height) >> skip) > max {
+    while (desc.width >> skip) > max || (h >> skip) > max {
         if skip + 1 >= u32::from(desc.mip_levels) {
             break;
         }
@@ -2133,7 +2160,7 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
-    let (idle_ms, most) = match memory {
+    let (mut idle_ms, mut most) = match memory {
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
@@ -2142,6 +2169,22 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    static BUDGET_BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(limit) = *BUDGET_BYTES.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb << 20)
+    }) {
+        let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+        if filled > limit * 85 / 100 {
+            let cap_idle = if filled > limit * 95 / 100 { 2_500 } else { 5_000 };
+            idle_ms = idle_ms.min(cap_idle);
+            let need = filled.saturating_sub(limit * 72 / 100);
+            most = if most == u64::MAX { need } else { most.max(need) };
+        }
+    }
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);

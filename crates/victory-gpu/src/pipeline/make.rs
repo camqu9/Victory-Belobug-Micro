@@ -33,6 +33,7 @@ use super::host::{GraphicsState, HostPipeline};
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
+    left_out: bool,
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
@@ -59,10 +60,12 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let left_out = is_left_out(&shaders);
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
             shaders,
             graphics,
+            left_out,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
@@ -80,9 +83,13 @@ impl Pending {
         // crashed under stays inside the call for good (see [`guard_start`]),
         // and anyone else asking would wait for it forever.
         if self.made.get().is_none() {
-            let made = if is_bad_key(&self.key) {
+            let made = if self.left_out {
+                None
+            } else if is_bad_key(&self.key) {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
+                None
+            } else if !super::known::probe(&self.key, &self.shaders, self.graphics.as_deref(), self.screen) {
                 None
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
@@ -97,6 +104,52 @@ impl Pending {
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
+}
+
+/// Whether any shader's 16-digit hash is listed in `VICTORY_SKIP_PIPELINES`.
+fn skipped_in_env(shaders: &[Arc<Shader>]) -> bool {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    let hashes = HASHES.get_or_init(|| {
+        std::env::var("VICTORY_SKIP_PIPELINES")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect()
+    });
+    !hashes.is_empty() && shaders.iter().any(|s| hashes.iter().any(|h| h == &s.hash))
+}
+
+fn named_compute(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
+    shaders
+        .iter()
+        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+}
+
+fn is_left_out(shaders: &[Arc<Shader>]) -> bool {
+    if skipped_in_env(shaders) {
+        return true;
+    }
+    static SKIP_ACTIVATE: OnceLock<bool> = OnceLock::new();
+    if *SKIP_ACTIVATE.get_or_init(|| std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0"))
+        && named_compute(shaders, b"CS_ScreenProbes_ActivateRays")
+    {
+        return true;
+    }
+    static SKIP_RT: OnceLock<bool> = OnceLock::new();
+    let skip_rt = *SKIP_RT.get_or_init(|| {
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        !builder && std::env::var_os("VICTORY_RT_RESOLVE").is_some_and(|v| v == "0")
+    });
+    skip_rt
+        && [
+            &b"CS_RaytracingResolve"[..],
+            &b"CS_RTDistantShadowTrace"[..],
+            &b"CS_GatherRaymarched"[..],
+            &b"CS_LaserLightShadowRaytracing"[..],
+        ]
+        .iter()
+        .any(|n| named_compute(shaders, n))
 }
 
 /// Pipelines not made for being on the list of those the driver's compiler
@@ -130,6 +183,13 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
 
 fn is_bad_key(key: &str) -> bool {
     bad_keys(|keys| keys.contains(key))
+}
+
+pub(super) fn note_bad_from_probe(key: &str) {
+    SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
+    bad_keys(|keys| {
+        keys.insert(key.to_owned());
+    });
 }
 
 /// Whether the driver's compiler crashes are caught
@@ -391,6 +451,9 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.left_out {
+        return None;
+    }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
@@ -406,6 +469,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
+    if p.left_out {
+        return false;
+    }
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
 }
@@ -413,7 +479,7 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
-    if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if !p.left_out && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
     }
@@ -716,6 +782,7 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 /// the cache saved (at most every 20 s).
 fn drained() {
     use super::library::{EARLY, LOADED, MADE};
+    super::known::shutdown_probes();
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         tracing::info!(
             made = MADE.load(Ordering::Relaxed),

@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -267,10 +267,13 @@ pub fn use_translations(dir: PathBuf) {
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) -> bool {
+    if crate::host::host().is_none() {
+        return false;
+    }
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return true };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     walk_pipelines(dir, |n, bytes| {
@@ -294,6 +297,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+    true
 }
 
 #[allow(clippy::type_complexity)]
@@ -462,6 +466,321 @@ impl GraphicsState {
             .collect();
         Some(g)
     }
+}
+
+const PROBE_RECYCLE: usize = 48;
+const PROBE_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+const PROBE_COMPILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+struct ProbeWorker {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    rx: std::sync::mpsc::Receiver<String>,
+    uses: usize,
+}
+
+impl ProbeWorker {
+    fn spawn() -> Option<Self> {
+        let exe = std::env::current_exe().ok()?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["warm", "--these", "probe"])
+            .env("VICTORY_PROBE_WORKER", "1")
+            .env("VICTORY_COMPILER_GUARD", "0")
+            .env("VICTORY_PIPELINE_BOOK", "0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("victory-probe-rx".into())
+            .spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { child, stdin, rx, uses: 0 })
+    }
+
+    /// Waits up to `timeout` for one line from `rx`, polling `child.try_wait()`
+    /// every 50 ms so a crashed child is detected immediately even if a pipe
+    /// handle was inherited elsewhere.
+    fn recv_checked(&mut self, timeout: std::time::Duration) -> Result<String, &'static str> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err("hung");
+            }
+            let step = (deadline - now).min(std::time::Duration::from_millis(50));
+            match self.rx.recv_timeout(step) {
+                Ok(line) => return Ok(line),
+                Err(RecvTimeoutError::Disconnected) => return Err("crashed"),
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Ok(Some(_)) = self.child.try_wait() {
+                        // Drain once in case a final line arrived just before exit.
+                        if let Ok(line) = self.rx.try_recv() {
+                            return Ok(line);
+                        }
+                        return Err("crashed");
+                    }
+                }
+            }
+        }
+    }
+
+    fn kill_and_reap(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static PROBE_WORKER: Mutex<Option<ProbeWorker>> = Mutex::new(None);
+
+/// Releases idle probe worker processes when the pipeline queue drains so they
+/// hold zero RAM/VRAM during steady gameplay.
+pub(super) fn shutdown_probes() {
+    if let Ok(mut guard) = PROBE_WORKER.try_lock()
+        && let Some(old) = guard.take()
+    {
+        old.kill_and_reap();
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[usize::from(b >> 4)]);
+        out.push(HEX[usize::from(b & 0xf)]);
+    }
+    // SAFETY: `HEX` contains only ASCII bytes.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+fn hex_decode(line: &str) -> Option<Vec<u8>> {
+    let bytes = line.trim().as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let val = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((val(pair[0])? << 4) | val(pair[1])?);
+    }
+    Some(out)
+}
+
+fn encode_probe(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> String {
+    let mut raw = Vec::new();
+    raw.push(shaders.len() as u8);
+    for s in shaders {
+        let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
+        raw.push(stage);
+        raw.extend((s.container.len() as u32).to_le_bytes());
+        raw.extend(&s.container);
+    }
+    raw.push(u8::from(graphics.is_some()));
+    if let Some(g) = graphics {
+        g.put(&mut raw);
+    }
+    hex_encode(&raw)
+}
+
+fn decode_probe(raw: &[u8]) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+    let (&count, mut rest) = raw.split_first()?;
+    let mut shaders = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let (&stage, after_stage) = rest.split_first()?;
+        let (len_bytes, after_len) = after_stage.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*len_bytes) as usize;
+        let container = after_len.get(..len)?;
+        rest = after_len.get(len..)?;
+        shaders.push(super::shader(STAGES.get(usize::from(stage))?, container));
+    }
+    let (&has_g, rest) = rest.split_first()?;
+    let g = match has_g {
+        0 => None,
+        _ => Some(Box::new(GraphicsState::get(rest)?)),
+    };
+    Some((shaders, g))
+}
+
+/// Child-process loop (`victory.exe warm --these probe`): compiles each
+/// pipeline sent on `stdin` so any driver compiler crash dies in this child
+/// instead of the running game.
+pub fn probe_stream() {
+    if crate::host::host().is_none() {
+        return;
+    }
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some(raw) = hex_decode(&line) else {
+            break;
+        };
+        if writeln!(stdout, "R").and_then(|()| stdout.flush()).is_err() {
+            break;
+        }
+        let made = decode_probe(&raw)
+            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+            .is_some();
+        let reply = if made { "1" } else { "0" };
+        if writeln!(stdout, "{reply}").and_then(|()| stdout.flush()).is_err() {
+            break;
+        }
+    }
+}
+
+/// Tests an unseen pipeline in an isolated child process before compiling it
+/// in the game process (`VICTORY_PROBE_PIPELINES=0` disables). Returns `true`
+/// when safe to build on the game's device, `false` when refused or crashed.
+pub(super) fn probe(
+    key: &str,
+    shaders: &[Arc<Shader>],
+    graphics: Option<&GraphicsState>,
+    screen: bool,
+) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let enabled = *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_PROBE_WORKER").is_none()
+            && std::env::var_os("VICTORY_PROBE_PIPELINES").is_none_or(|v| v != "0")
+    });
+    if !enabled || shaders.is_empty() {
+        return true;
+    }
+    // Always initialize the main game's D3D12 device before spawning any probe
+    // worker so probe processes never race it for VRAM / descriptor heap space.
+    if crate::host::host().is_none() {
+        return false;
+    }
+    static DONE: Mutex<Option<(String, HashSet<String>)>> = Mutex::new(None);
+    let fp = {
+        let mut guard = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        let (fp, keys) = guard.get_or_insert_with(|| {
+            let fp = fingerprint();
+            let listed = super::library::folder()
+                .and_then(|d| std::fs::read_to_string(d.join("warm-done.txt")).ok())
+                .unwrap_or_default();
+            let mut set = HashSet::new();
+            for line in listed.lines() {
+                if let Some((of, k)) = line.split_once(' ')
+                    && of == fp
+                {
+                    set.insert(k.trim().to_owned());
+                }
+            }
+            (fp, set)
+        });
+        if keys.contains(key) {
+            return true;
+        }
+        fp.clone()
+    };
+
+    let _ = screen;
+    let payload = encode_probe(shaders, graphics);
+    let mut slot = PROBE_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        if slot.is_none() {
+            *slot = ProbeWorker::spawn();
+        }
+        let Some(w) = slot.as_mut() else {
+            if attempt < 2 {
+                continue;
+            }
+            tracing::warn!(key, "could not spawn pipeline probe worker; skipping unverified pipeline for this run");
+            return false;
+        };
+        let sent = writeln!(w.stdin, "{payload}").and_then(|()| w.stdin.flush());
+        let ack = if sent.is_ok() {
+            w.recv_checked(PROBE_ACK_TIMEOUT)
+        } else {
+            Err("pipe")
+        };
+        if ack.as_deref().map(str::trim) != Ok("R") {
+            if let Some(dead) = slot.take() {
+                dead.kill_and_reap();
+            }
+            if attempt < 2 {
+                continue;
+            }
+            tracing::warn!(key, "pipeline probe worker did not acknowledge; skipping unverified pipeline for this run");
+            return false;
+        }
+        match w.recv_checked(PROBE_COMPILE_TIMEOUT) {
+            Ok(res) if matches!(res.trim(), "1" | "0") => {
+                let ok = res.trim() == "1";
+                w.uses += 1;
+                if w.uses >= PROBE_RECYCLE
+                    && let Some(old) = slot.take()
+                {
+                    old.kill_and_reap();
+                }
+                drop(slot);
+                {
+                    let mut guard = DONE.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((_, keys)) = guard.as_mut() {
+                        keys.insert(key.to_owned());
+                    }
+                }
+                if let Some(dir) = super::library::folder()
+                    && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("warm-done.txt"))
+                {
+                    let _ = writeln!(f, "{fp} {key}");
+                }
+                return ok;
+            }
+            why => {
+                let reason = match why {
+                    Err(r) => r,
+                    Ok(_) => "bad reply",
+                };
+                if let Some(dead) = slot.take() {
+                    dead.kill_and_reap();
+                }
+                drop(slot);
+                tracing::error!(
+                    key,
+                    reason,
+                    ?shaders,
+                    "pipeline probe worker failed in driver compiler; recorded in warm-bad.txt and skipped"
+                );
+                super::make::note_bad_from_probe(key);
+                if let Some(dir) = super::library::folder()
+                    && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("warm-bad.txt"))
+                {
+                    let _ = writeln!(f, "{key} probe {reason}: {shaders:?}");
+                }
+                return false;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

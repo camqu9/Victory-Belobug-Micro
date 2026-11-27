@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -16,7 +16,7 @@ use victory_hle::known_pipelines as known;
 /// and the translations' memory goes with it.
 const AT_ONCE: usize = 40;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
-const LONGEST: Duration = Duration::from_secs(180);
+const LONGEST: Duration = Duration::from_secs(10);
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
@@ -29,6 +29,12 @@ fn folder() -> Result<PathBuf> {
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
+        if these == "probe" {
+            let cfg = victory_core::Config::load()?;
+            victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+            known::probe_stream();
+            std::process::exit(0);
+        }
         return make(&dir, &these);
     }
     let began = Instant::now();
@@ -85,7 +91,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             state.0.push(ms);
             state.1 += usize::from(!there);
             let count = state.0.len();
-            if count.is_multiple_of(1000) {
+            if count.is_multiple_of(100) {
                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
             }
             drop(state);
@@ -165,60 +171,82 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn start_worker(these: &[usize]) -> Result<Child> {
     use std::os::windows::process::CommandExt;
-    const IDLE_PRIORITY_CLASS: u32 = 0x40;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::current_exe().context("could not locate the warm worker executable")?;
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     Command::new(&exe)
         .args(["warm", "--these", &list.join(",")])
+        .env("VICTORY_PROBE_WORKER", "1")
+        .env("VICTORY_COMPILER_GUARD", "0")
+        .env("VICTORY_PIPELINE_BOOK", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(IDLE_PRIORITY_CLASS)
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .with_context(|| format!("could not spawn {}", exe.display()))
 }
 
 /// On abnormal exit, return the number of reports before the failure and the exit reason.
 fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
+    use std::sync::mpsc::RecvTimeoutError;
     let Some(out) = process.stdout.take() else {
         let _ = process.kill();
         process.wait().context("warm worker stdout unavailable, failed to reap worker")?;
         anyhow::bail!("warm worker stdout unavailable");
     };
-    let process = Mutex::new(process);
-    let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
-    let hung = AtomicBool::new(false);
-    let mut made = 0;
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            while !over.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
-                if lock(&heard).elapsed() > LONGEST {
-                    hung.store(true, Ordering::Relaxed);
-                    let _ = lock(&process).kill();
-                    return;
-                }
-            }
-        });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         for line in BufReader::new(out).lines().map_while(Result::ok) {
-            *lock(&heard) = Instant::now();
-            let mut words = line.split(' ');
-            if words.next() == Some("made")
-                && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
-                && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
-            {
-                made += 1;
-                each(n, ms, there == "1");
+            if tx.send(line).is_err() {
+                break;
             }
         }
-        over.store(true, Ordering::Relaxed);
     });
-    let status = lock(&process).wait();
+    let mut heard = Instant::now();
+    let mut hung = false;
+    let mut made = 0;
+    let handle_line = |line: &str, made: &mut usize, each: &mut dyn FnMut(usize, f64, bool)| {
+        let mut words = line.split(' ');
+        if words.next() == Some("made")
+            && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
+            && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
+        {
+            *made += 1;
+            each(n, ms, there == "1");
+        }
+    };
+    let status = loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => {
+                if line.trim() == "no_host" {
+                    let _ = process.wait();
+                    anyhow::bail!("warm worker could not create D3D12 host device");
+                }
+                heard = Instant::now();
+                handle_line(&line, &mut made, &mut each);
+            }
+            Err(RecvTimeoutError::Disconnected) => break process.wait(),
+            Err(RecvTimeoutError::Timeout) => {
+                if let Ok(Some(st)) = process.try_wait() {
+                    while let Ok(line) = rx.try_recv() {
+                        handle_line(&line, &mut made, &mut each);
+                    }
+                    break Ok(st);
+                }
+                if heard.elapsed() > LONGEST {
+                    hung = true;
+                    let _ = process.kill();
+                    break process.wait();
+                }
+            }
+        }
+    };
     let well = status.as_ref().is_ok_and(|s| s.success());
     if well {
         return Ok(None);
     }
-    let why = if hung.load(Ordering::Relaxed) {
+    let why = if hung {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
         status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
@@ -232,7 +260,7 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
-    known::make(dir, &these, |n, came| {
+    let ok = known::make(dir, &these, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
@@ -242,6 +270,11 @@ fn make(dir: &Path, these: &str) -> Result<()> {
             std::process::exit(1);
         }
     });
+    if !ok {
+        let _ = writeln!(out, "no_host");
+        let _ = out.flush();
+        std::process::exit(2);
+    }
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)

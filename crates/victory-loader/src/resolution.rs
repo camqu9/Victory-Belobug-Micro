@@ -244,6 +244,21 @@ pub fn picker_code(kind: u32) -> Vec<u8> {
     c
 }
 
+/// RAGE hang-detector thread (+0x2215aa0, `s_bExitWatchdog` test at +0x2215ab8):
+/// `mov al, [+0x4fa0882] ; test al, 1 ; jne +0x308` (to clean epilogue +0x2215dce).
+pub const WATCHDOG: Site = Site {
+    at: 0x2215ab8,
+    what: "hang-detector watchdog thread exit",
+    bytes: &[0x8a, 0x05, 0x82, 0x08, 0xfa, 0x04, 0xa8, 0x01, 0x0f, 0x85, 0x08, 0x03, 0x00, 0x00],
+};
+
+/// Unconditional jump to the watchdog's own clean epilogue (+0x2215dce).
+pub fn watchdog_off_code() -> Vec<u8> {
+    let mut c = WATCHDOG.bytes[..8].to_vec();
+    c.extend([0xe9, 0x09, 0x03, 0x00, 0x00, 0x90]);
+    c
+}
+
 /// Compares `site`'s bytes in the image of `size` bytes at `base`.
 ///
 /// # Safety
@@ -312,6 +327,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+    }
+    if std::env::var_os("VICTORY_NO_WATCHDOG").is_some_and(|v| v == "1") {
+        asked.push((&WATCHDOG, watchdog_off_code(), "off".into()));
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.

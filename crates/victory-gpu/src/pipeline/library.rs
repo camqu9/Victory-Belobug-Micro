@@ -446,6 +446,9 @@ fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
+            if std::env::var_os("VICTORY_PROBE_WORKER").is_some() {
+                return None;
+            }
             let _opening = crate::timeline::span("pipeline: open the host pipeline library");
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
@@ -462,9 +465,28 @@ fn library() -> Option<&'static Library> {
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        // SAFETY: the bytes outlive the library (kept beside it).
+        use windows::core::Interface;
+        let ptr = if bytes.is_empty() {
+            std::ptr::null()
+        } else {
+            bytes.as_ptr().cast()
+        };
+        // SAFETY: `bytes` outlives the library (kept beside it); `ptr` is null
+        // when `bytes` is empty, as D3D12 requires for an empty pipeline library.
         unsafe {
-            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
+            let mut out = std::ptr::null_mut();
+            (Interface::vtable(device).CreatePipelineLibrary)(
+                Interface::as_raw(device),
+                ptr,
+                bytes.len(),
+                &ID3D12PipelineLibrary::IID,
+                &mut out,
+            )
+            .ok()?;
+            if out.is_null() {
+                return Err(windows::core::Error::empty());
+            }
+            ID3D12PipelineLibrary::from_raw(out).cast()
         }
     };
     if !blob.bytes().is_empty() {
@@ -526,6 +548,7 @@ pub(crate) fn pipeline(
     };
     let wide = HSTRING::from(name);
     let Some(library) = library() else {
+        let _all = one_call();
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -552,8 +575,10 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
+    // Compiled outside any lock unless `VICTORY_LIBRARY_LOCK=1` is set
+    // (which serializes host PSO creation as well).
     let pso = {
+        let _all = one_call();
         let _call = call("make", name);
         create()?
     };
